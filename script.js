@@ -1913,7 +1913,36 @@ window.submitHealthConsultation = async function(event) {
   let aiHistory=[];let aiBusy=false;
   function aiAdd(text,role){const box=document.getElementById('healthAIChat');if(!box)return;const row=document.createElement('div');row.className=`health-ai-message ${role}`;if(role==='bot')row.innerHTML=`<span class="health-ai-avatar"><i class="fas fa-sparkles"></i></span><div></div>`;else row.innerHTML='<div></div>';row.querySelector('div').textContent=text;box.appendChild(row);box.scrollTop=box.scrollHeight;return row;}
   window.healthAIQuick=function(prefix){const input=document.getElementById('healthAIInput');if(input){input.value=prefix;input.focus();}};
-  window.healthAISend=async function(e){if(e)e.preventDefault();const input=document.getElementById('healthAIInput');const q=(input?.value||'').trim();if(!q||aiBusy)return false;aiBusy=true;input.value='';aiAdd(q,'user');aiHistory.push({role:'user',content:q});const typing=aiAdd('يكتب الآن…','bot');try{const endpoint=window.AL_MUGHALES_AI_ENDPOINT||'/api/ai';const res=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:`أنت مساعد صحي تثقيفي داخل مستشفى المغلس. أجب بالعربية وبوضوح. لا تشخّص، لا تصف جرعات أو أدوية علاجية، ولا تطمئن المستخدم في حالة طارئة. إذا ظهرت علامة طوارئ فاذكر ضرورة طلب مساعدة عاجلة. سؤال المستخدم: ${q}`,history:aiHistory.slice(-8)}),credentials:'omit'});let data={};try{data=await res.json();}catch(_){}if(!res.ok)throw new Error(data.error||'تعذر الاتصال');let ans=data.answer||data.response||data.result?.response||data.choices?.[0]?.message?.content;if(!ans)throw new Error('لم يصل رد مفهوم');if(typing?.parentNode)typing.parentNode.removeChild(typing);aiAdd(ans,'bot');aiHistory.push({role:'assistant',content:ans});}catch(err){if(typing?.parentNode)typing.parentNode.removeChild(typing);aiAdd('تعذر الاتصال بالمساعد الآن. جرّب مرة أخرى أو استخدم المكتبة الطبية.','bot');}finally{aiBusy=false;}return false;};
+  window.healthAISend=async function(e){
+    if(e)e.preventDefault();
+    const input=document.getElementById('healthAIInput');
+    const q=(input?.value||'').trim();
+    if(!q||aiBusy)return false;
+    aiBusy=true;input.value='';aiAdd(q,'user');
+    // أرسل المحادثة السابقة فقط؛ السؤال الحالي يرسل مرة واحدة في message.
+    const previousHistory=aiHistory.slice(-20);
+    const typing=aiAdd('يكتب الآن…','bot');
+    try{
+      const endpoint=window.AL_MUGHALES_AI_ENDPOINT||'/api/ai';
+      const res=await fetch(endpoint,{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({message:q,history:previousHistory,mode:'health'}),
+        credentials:'omit'
+      });
+      let data={};try{data=await res.json();}catch(_){}
+      if(!res.ok)throw new Error(data.error||'تعذر الاتصال');
+      const ans=data.answer||data.response||data.result?.response||data.choices?.[0]?.message?.content;
+      if(!ans)throw new Error('لم يصل رد مفهوم');
+      if(typing?.parentNode)typing.parentNode.removeChild(typing);
+      aiAdd(ans,'bot');
+      aiHistory.push({role:'user',content:q},{role:'assistant',content:ans});
+      aiHistory=aiHistory.slice(-20);
+    }catch(err){
+      if(typing?.parentNode)typing.parentNode.removeChild(typing);
+      aiAdd(err?.message||'تعذر الاتصال بالمساعد الآن. جرّب مرة أخرى.','bot');
+    }finally{aiBusy=false;}
+    return false;
+  };
 
   document.addEventListener('DOMContentLoaded',function(){renderChallenge();renderStreak();const [t,p]=daily[dailyIndex];const a=document.getElementById('health-daily-title'),b=document.getElementById('health-daily-text');if(a)a.textContent=t;if(b)b.textContent=p;});
 })();
