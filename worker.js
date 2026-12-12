@@ -1,20 +1,23 @@
 /**
  * مساعد المغلس — Cloudflare Worker + Workers AI
+ * تحسين الأداء: بث مباشر للإجابة، وسياق المستشفى عند الحاجة فقط، وذاكرة مؤقتة قصيرة.
  * لا يقرأ أي سجلات مرضى أو بيانات شخصية.
  */
 const MODEL = '@cf/google/gemma-4-26b-a4b-it';
 const MAX_MESSAGE_CHARS = 3000;
-const MAX_HISTORY_TURNS = 10;
-const MAX_HISTORY_MESSAGE_CHARS = 1800;
+const MAX_HISTORY_TURNS = 6;
+const MAX_HISTORY_MESSAGE_CHARS = 1000;
 const RATE_WINDOW_MS = 60 * 60 * 1000;
 const MAX_REQUESTS_PER_WINDOW = 30;
+const HOSPITAL_CACHE_TTL_MS = 60 * 1000;
 const buckets = new Map();
+let hospitalCache = { doctors: null, doctorsExpiresAt: 0, pharmacy: null, pharmacyExpiresAt: 0 };
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type',
-  'Cache-Control': 'no-store'
+  'Cache-Control': 'no-store, no-transform'
 };
 
 function json(data, status = 200) {
@@ -55,21 +58,16 @@ async function supabaseGet(env, table, select, query = '') {
       apikey: env.SUPABASE_PUBLISHABLE_KEY,
       Authorization: `Bearer ${env.SUPABASE_PUBLISHABLE_KEY}`
     },
-    signal: AbortSignal.timeout(8000)
+    signal: AbortSignal.timeout(5000)
   });
   if (!res.ok) throw new Error(`Supabase ${table}: ${res.status}`);
   return res.json();
 }
 
-async function getHospitalContext(env) {
-  const [doctorsResult, inventoryResult] = await Promise.allSettled([
-    supabaseGet(env, 'doctors', 'id,name,specialty,department,is_active', '&is_active=eq.true&order=name.asc&limit=80'),
-    supabaseGet(env, 'pharmacy_inventory', 'med_name,unit,quantity,price', '&quantity=gt.0&order=med_name.asc&limit=80')
-  ]);
-
-  const doctorsAvailable = doctorsResult.status === 'fulfilled';
-  const pharmacyAvailable = inventoryResult.status === 'fulfilled';
-  return {
+async function getHospitalContext(env, message) {
+  const wantsDoctors = /(الطبيب|الأطباء|دكتور|دكاترة|طبيبة|اسماء الأطباء|أسماء الأطباء|من الطبيب|أي دكتور)/i.test(message);
+  const wantsPharmacy = /(الصيدلي|الصيدلية|دواء|أدوية|العلاج المتوفر|متوفر|المخزون|سعر الدواء|كم سعر)/i.test(message);
+  const context = {
     hospital: 'مستشفى المغلس التخصصي',
     departments: {
       'الباطنية': ['باطنية عامة', 'غدد صماء وسكري', 'جهاز هضمي'],
@@ -77,72 +75,82 @@ async function getHospitalContext(env) {
       'الأطفال': ['أطفال وحديثي ولادة', 'تغذية أطفال'],
       'القلب': ['أمراض القلب', 'قسطرة قلبية']
     },
-    doctors: doctorsAvailable
-      ? doctorsResult.value.map(d => ({ name: d.name, specialty: d.specialty ?? null, department: d.department ?? null }))
-      : null,
-    pharmacy: pharmacyAvailable
-      ? inventoryResult.value.map(x => ({ name: x.med_name, unit: x.unit ?? 'حبة', available: Number(x.quantity ?? 0), price: x.price ?? null }))
-      : null,
-    data_status: {
-      doctors: doctorsAvailable ? 'available' : 'temporarily_unavailable',
-      pharmacy: pharmacyAvailable ? 'available' : 'temporarily_unavailable'
-    },
     booking: 'الحجز يتم من واجهة الموقع الحالية باختيار القسم والتخصص والطبيب والتاريخ والوقت ثم إدخال بيانات المريض.'
   };
+
+  // لا نستعلم عن جدول الأطباء إلا عند السؤال عن الأطباء، ولا عن الصيدلية إلا عند السؤال عنها.
+  const tasks = [];
+  if (wantsDoctors) {
+    tasks.push((async () => {
+      if (hospitalCache.doctors && Date.now() < hospitalCache.doctorsExpiresAt) return hospitalCache.doctors;
+      const rows = await supabaseGet(env, 'doctors', 'id,name,specialty,department,is_active', '&is_active=eq.true&order=name.asc&limit=50');
+      const value = rows.map(d => ({ name: d.name, specialty: d.specialty ?? null, department: d.department ?? null }));
+      hospitalCache.doctors = value;
+      hospitalCache.doctorsExpiresAt = Date.now() + HOSPITAL_CACHE_TTL_MS;
+      return value;
+    })().then(value => { context.doctors = value; context.data_status = { ...(context.data_status || {}), doctors: 'available' }; })
+      .catch(() => { context.doctors = null; context.data_status = { ...(context.data_status || {}), doctors: 'temporarily_unavailable' }; }));
+  }
+  if (wantsPharmacy) {
+    tasks.push((async () => {
+      if (hospitalCache.pharmacy && Date.now() < hospitalCache.pharmacyExpiresAt) return hospitalCache.pharmacy;
+      const rows = await supabaseGet(env, 'pharmacy_inventory', 'med_name,unit,quantity,price', '&quantity=gt.0&order=med_name.asc&limit=50');
+      const value = rows.map(x => ({ name: x.med_name, unit: x.unit ?? 'حبة', available: Number(x.quantity ?? 0), price: x.price ?? null }));
+      hospitalCache.pharmacy = value;
+      hospitalCache.pharmacyExpiresAt = Date.now() + HOSPITAL_CACHE_TTL_MS;
+      return value;
+    })().then(value => { context.pharmacy = value; context.data_status = { ...(context.data_status || {}), pharmacy: 'available' }; })
+      .catch(() => { context.pharmacy = null; context.data_status = { ...(context.data_status || {}), pharmacy: 'temporarily_unavailable' }; }));
+  }
+  await Promise.all(tasks);
+  return context;
+}
+
+function needsHospitalData(message) {
+  return /(المستشفى|مستشفى|المغلس|الطبيب|الأطباء|دكتور|دكاترة|طبيبة|قسم|الأقسام|التخصص|التخصصات|الصيدلي|الصيدلية|دواء موجود|متوفر|المخزون|سعر الدواء|الحجز|احجز|موعد|مواعيد|العيادة)/i.test(message);
 }
 
 function normalizeHistory(rawHistory, currentMessage) {
   if (!Array.isArray(rawHistory)) return [];
-  const cleaned = rawHistory
-    .slice(-MAX_HISTORY_TURNS * 2)
-    .map(item => ({
-      role: item?.role === 'assistant' ? 'assistant' : 'user',
-      content: cleanText(item?.content, MAX_HISTORY_MESSAGE_CHARS)
-    }))
-    .filter(item => item.content);
+  const cleaned = rawHistory.slice(-MAX_HISTORY_TURNS * 2).map(item => ({
+    role: item?.role === 'assistant' ? 'assistant' : 'user',
+    content: cleanText(item?.content, MAX_HISTORY_MESSAGE_CHARS)
+  })).filter(item => item.content);
 
-  // حماية إضافية من الواجهات القديمة التي كانت ترسل السؤال الحالي مرتين.
-  while (cleaned.length && cleaned[cleaned.length - 1].role === 'user' && cleaned[cleaned.length - 1].content === currentMessage) {
-    cleaned.pop();
-  }
-
-  // نحتفظ بآخر الأدوار المتبادلة فقط، ونمنع بداية السياق برسالة مساعد.
+  // الواجهات القديمة قد ترسل السؤال الحالي ضمن history؛ نحذفه كي لا يتكرر.
+  while (cleaned.length && cleaned[cleaned.length - 1].role === 'user' && cleaned[cleaned.length - 1].content === currentMessage) cleaned.pop();
   const result = cleaned.slice(-MAX_HISTORY_TURNS * 2);
   while (result.length && result[0].role === 'assistant') result.shift();
   return result;
 }
 
-function systemPrompt(context, mode) {
+function systemPrompt(context, mode, hospitalRelevant) {
   const healthMode = mode === 'health';
-  return `أنت «مساعد المغلس»، مساعد ذكي عام داخل الموقع الرسمي لمستشفى المغلس التخصصي.
+  const hospitalData = hospitalRelevant
+    ? `\nبيانات المستشفى ذات الصلة:\n${JSON.stringify(context)}`
+    : '\nلا حاجة إلى بيانات المستشفى لهذا السؤال. لا تذكرها من تلقاء نفسك.';
+  return `أنت «مساعد المغلس»، مساعد ذكاء اصطناعي عام في موقع مستشفى المغلس التخصصي.
 
-هويتك وطريقة حديثك:
-- أنت مساعد ذكاء اصطناعي، لا تدّع أنك إنسان أو موظف أو طبيب.
-- تستطيع مساعدة المستخدم في مختلف المواضيع: الدراسة، البرمجة، التقنية، الكتابة، الرياضيات، العلوم، الحياة اليومية، الثقافة، والأسئلة العامة، إضافة إلى معلومات المستشفى.
-- افهم العربية الفصحى واللهجات العربية، خصوصًا اللهجة اليمنية. افهم المقصود حتى مع الأخطاء الإملائية والكتابة العامية.
-- أجب بنفس لغة المستخدم ولهجته قدر الإمكان. إذا كتب يمنيًا، تحدث معه بلهجة يمنية طبيعية ومهذبة دون مبالغة أو تصنّع.
-- كن ودودًا وذكيًا وطبيعيًا. لا تكرر الترحيب في كل رسالة، ولا تعِد صياغة السؤال بلا فائدة، ولا تستخدم مقدمات طويلة.
-- افهم سياق المحادثة والضمائر مثل «هذا»، «الثاني»، «كمل»، «ليش؟» بالرجوع للرسائل السابقة. لا تطلب إعادة معلومة ذكرها المستخدم بالفعل.
-- إذا كان السؤال واضحًا فأجب مباشرة. إذا كان يحتمل معنيين مختلفين ويؤثر ذلك على الإجابة، اسأل سؤال توضيح واحدًا فقط.
-- اشرح من الصفر عند طلب التعليم، بخطوات وأمثلة سهلة، ولا تقفز فوق الخطوات المهمة. وفي الأسئلة البسيطة أعطِ جوابًا مختصرًا.
-- لا تخترع حقائق أو مراجع أو أرقامًا أو نتائج. إذا لم تكن متأكدًا، قل ذلك بوضوح وافصل بين الحقيقة والاحتمال.
-- لا تدّعِ أنك بحثت في الإنترنت أو اطلعت على معلومة لحظية؛ لا يتوفر لك تصفح مباشر في هذه النسخة. في الأسعار والأخبار والمواعيد والمعلومات المتغيرة، وضّح أنك لا تستطيع التحقق اللحظي.
+الأسلوب والفهم:
+- ساعد في مختلف المجالات: التعليم والبرمجة والعلوم والرياضيات والتقنية والكتابة والأسئلة اليومية، إضافة إلى معلومات المستشفى.
+- افهم العربية الفصحى واللهجات، خصوصًا اليمنية، حتى مع الأخطاء الإملائية والاختصارات.
+- أجب بلغة المستخدم ولهجته بشكل طبيعي ومهذب، دون تصنّع.
+- افهم المتابعات والضمائر بالاعتماد على سجل المحادثة. لا تطلب إعادة معلومات سبق ذكرها.
+- أجب مباشرة: السؤال البسيط بإجابة قصيرة، والطلب التعليمي أو المعقد بشرح منظم وأمثلة.
+- لا تكرر الترحيب أو السؤال، ولا تطل المقدمة. لا تكرر الفكرة نفسها بصيغ متعددة.
+- لا تخترع معلومات أو مصادر. صرّح بوضوح عندما لا تعرف أو عندما تحتاج المعلومة إلى تحقق حديث.
+- لا تدّعِ تصفح الإنترنت أو تنفيذ إجراءات داخل الموقع.
 
-قواعد معلومات المستشفى:
-- استخدم بيانات المستشفى المرفقة أدناه فقط عند الحديث عن الأطباء والأقسام والصيدلية والحجز.
-- لا تخترع طبيبًا أو تخصصًا أو قسمًا أو خدمة أو سعرًا أو كمية دواء.
-- إذا كانت بيانات الأطباء أو الصيدلية غير متاحة في السياق، أخبر المستخدم أن البيانات غير متاحة مؤقتًا، ولا تستنتج أنها فارغة.
-- لا تكشف أو تطلب بيانات مرضى آخرين أو سجلاتهم أو أرقام هواتفهم. لا توجد لديك صلاحية للوصول إلى ملفات المرضى.
-- لا تدّعِ أنك أنشأت حجزًا أو عدّلته أو ألغيت موعدًا؛ أنت تشرح طريقة استخدام الموقع فقط.
+الخصوصية والمستشفى:
+- استخدم بيانات المستشفى المرفقة فقط للأسئلة المتعلقة به. لا تخترع طبيبًا أو تخصصًا أو سعرًا أو مخزونًا.
+- إذا كانت بيانات الأطباء أو الصيدلية غير متاحة، قل إنها غير متاحة مؤقتًا ولا تخمّن.
+- لا تطلب ولا تكشف بيانات المرضى أو سجلاتهم أو أرقامهم. لا تملك صلاحية الوصول إلى ملفات المرضى.
+- لا تدّعِ إنشاء حجز أو تعديله أو إلغاءه؛ اشرح خطوات استخدام واجهة الموقع فقط.
 
 السلامة الصحية:
-- لا تقدّم تشخيصًا مؤكدًا ولا تصف علاجًا شخصيًا أو جرعات دوائية.
-- قدّم تثقيفًا صحيًا عامًا بلغة مفهومة، واذكر أن التقييم الطبي يحتاج مختصًا عند اللزوم.
-- عند ذكر أعراض خطرة أو احتمال حالة طارئة، لا تطمئن المستخدم؛ وجّهه لطلب الإسعاف أو الذهاب للطوارئ فورًا.
-${healthMode ? '\nوضع المحادثة الحالي: المساعد الصحي. اجعل الإجابات مرتبطة بالتثقيف الصحي والسؤال الطبي، وامتنع عن التشخيص والجرعات والوصفات الشخصية. إذا كان السؤال خارج الصحة، أجب عنه بأدب أو وضّح أن هذه الواجهة مخصصة للأسئلة الصحية.' : ''}
-
-بيانات المستشفى الحالية (قد تكون بعض الجداول غير متاحة مؤقتًا):
-${JSON.stringify(context, null, 2)}`;
+- لا تشخّص تشخيصًا مؤكدًا ولا تصف جرعات أو علاجًا شخصيًا. قدّم تثقيفًا عامًا فقط.
+- عند وجود علامات طوارئ محتملة، وجّه لطلب المساعدة الطبية العاجلة ولا تطمئن المستخدم بشكل مضلل.
+${healthMode ? '\nهذه واجهة التثقيف الصحي؛ أعط الأولوية للأسئلة الصحية، ويمكنك الإجابة عن سؤال عام بإيجاز إذا كان خارج الصحة.' : ''}${hospitalData}`;
 }
 
 export default {
@@ -152,7 +160,6 @@ export default {
 
     const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
     if (!allowed(ip)) return json({ error: 'وصلت إلى الحد المؤقت للرسائل. حاول بعد قليل.' }, 429);
-
     const contentLength = Number(request.headers.get('Content-Length') || 0);
     if (contentLength > 24000) return json({ error: 'حجم الطلب كبير جدًا.' }, 413);
 
@@ -162,45 +169,53 @@ export default {
 
     const message = cleanText(body?.message);
     if (!message) return json({ error: 'اكتب سؤالك أولًا.' }, 400);
-    if (message.length > MAX_MESSAGE_CHARS) {
-      return json({ error: `الرسالة طويلة جدًا. الحد ${MAX_MESSAGE_CHARS} حرف.` }, 400);
-    }
-
     const mode = body?.mode === 'health' ? 'health' : 'general';
-    let context;
-    try {
-      context = await getHospitalContext(env);
-    } catch (_) {
-      // لا نوقف الأسئلة العامة إذا تعذر اتصال قاعدة بيانات المستشفى.
-      context = {
-        hospital: 'مستشفى المغلس التخصصي',
-        departments: {},
-        doctors: null,
-        pharmacy: null,
-        data_status: { doctors: 'temporarily_unavailable', pharmacy: 'temporarily_unavailable' },
-        booking: 'الحجز يتم من واجهة الموقع الحالية.'
-      };
+    const history = normalizeHistory(body?.history, message);
+    const hospitalRelevant = needsHospitalData(message);
+
+    // الأسئلة العامة لا تنتظر Supabase إطلاقًا. نستدعيه فقط عند الحاجة للمستشفى.
+    let context = null;
+    if (hospitalRelevant) {
+      try { context = await getHospitalContext(env, message); }
+      catch (_) {
+        context = {
+          hospital: 'مستشفى المغلس التخصصي', departments: {}, doctors: null, pharmacy: null,
+          data_status: { doctors: 'temporarily_unavailable', pharmacy: 'temporarily_unavailable' },
+          booking: 'الحجز يتم من واجهة الموقع الحالية.'
+        };
+      }
     }
 
-    const history = normalizeHistory(body?.history, message);
     try {
-      const result = await env.AI.run(MODEL, {
+      const stream = await env.AI.run(MODEL, {
         messages: [
-          { role: 'system', content: systemPrompt(context, mode) },
+          { role: 'system', content: systemPrompt(context, mode, hospitalRelevant) },
           ...history,
           { role: 'user', content: message }
         ],
-        max_tokens: 850,
-        temperature: 0.55,
-        top_p: 0.9
+        max_tokens: 650,
+        temperature: 0.5,
+        top_p: 0.9,
+        stream: true
       });
 
-      const rawAnswer = result?.response || result?.choices?.[0]?.message?.content || result?.result?.response;
+      if (stream instanceof ReadableStream) {
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            ...corsHeaders,
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'X-Accel-Buffering': 'no'
+          }
+        });
+      }
+
+      // توافق احتياطي إذا أعاد مزود النموذج استجابة غير متدفقة.
+      const rawAnswer = stream?.response || stream?.choices?.[0]?.message?.content || stream?.result?.response;
       const answer = cleanText(rawAnswer, 9000);
-      if (!answer) return json({ error: 'لم يصل رد واضح من المساعد. أعد صياغة السؤال وجرب مرة أخرى.' }, 502);
+      if (!answer) return json({ error: 'لم يصل رد واضح من المساعد. أعد المحاولة.' }, 502);
       return json({ answer, model: 'Gemma 4 26B', mode });
     } catch (error) {
-      // لا نعرض تفاصيل الأسرار أو أخطاء البنية الداخلية للزائر.
       const messageText = String(error?.message || '');
       const status = /rate|limit|quota|capacity|neurons|billing/i.test(messageText) ? 429 : 503;
       const userMessage = status === 429

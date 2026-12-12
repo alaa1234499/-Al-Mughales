@@ -510,16 +510,39 @@
             if(data.choices&&data.choices[0]&&data.choices[0].message&&typeof data.choices[0].message.content==='string')return data.choices[0].message.content;
             return '';
         }
-        async function ask(q,historySnapshot){
+        async function ask(q,historySnapshot,onChunk){
             if(!AI_ENDPOINT)return 'المساعد الذكي غير مكتمل الإعداد.';
             var controller=new AbortController();
-            var timer=setTimeout(function(){controller.abort();},30000);
+            var timer=setTimeout(function(){controller.abort();},60000);
             try{
                 var res=await fetch(AI_ENDPOINT,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:q,history:historySnapshot,mode:'general'}),signal:controller.signal,credentials:'omit'});
-                var data={}; try{data=await res.json();}catch(_){data={};}
-                if(!res.ok)throw new Error(data.error||'تعذر الاتصال بالمساعد');
-                var answer=normalizeAnswer(data); if(!answer)throw new Error('وصل رد غير مفهوم');
-                return answer;
+                if(!res.ok){var errData={};try{errData=await res.json();}catch(_){}throw new Error(errData.error||'تعذر الاتصال بالمساعد');}
+                var type=(res.headers.get('content-type')||'').toLowerCase();
+                if(type.indexOf('text/event-stream')!==-1 && res.body){
+                    var reader=res.body.getReader(),decoder=new TextDecoder(),buffer='',answer='';
+                    while(true){
+                        var part=await reader.read();if(part.done)break;
+                        buffer+=decoder.decode(part.value,{stream:true});
+                        var frames=buffer.split(/\r?\n\r?\n/);buffer=frames.pop()||'';
+                        for(var i=0;i<frames.length;i++){
+                            var lines=frames[i].split(/\r?\n/);
+                            for(var j=0;j<lines.length;j++){
+                                var line=lines[j].trim();if(!line.startsWith('data:'))continue;
+                                var payload=line.slice(5).trim();if(!payload||payload==='[DONE]')continue;
+                                try{
+                                    var obj=JSON.parse(payload);
+                                    var token=typeof obj.response==='string'?obj.response:(obj.choices&&obj.choices[0]&&obj.choices[0].delta&&obj.choices[0].delta.content)||'';
+                                    if(token){answer+=token;if(onChunk)onChunk(answer);}
+                                }catch(_){/* تجاهل إطار ناقص أو غير نصي */}
+                            }
+                        }
+                    }
+                    if(!answer)throw new Error('انتهى الاتصال دون وصول إجابة. أعد المحاولة.');
+                    return answer.trim();
+                }
+                var data={};try{data=await res.json();}catch(_){}
+                var answer=normalizeAnswer(data);if(!answer)throw new Error('وصل رد غير مفهوم');
+                if(onChunk)onChunk(answer);return answer;
             }catch(err){
                 if(err&&err.name==='AbortError')return 'الاتصال أخذ وقتًا أطول من المتوقع. جرّب مرة أخرى.';
                 return (err&&err.message&&err.message!=='Failed to fetch') ? err.message : 'تعذر الاتصال بالمساعد الذكي الآن. جرّب مرة أخرى.';
@@ -529,9 +552,8 @@
         window.alMughalesSendText=async function(q){
             q=(q||'').trim(); if(!q||busy)return false;
             openPanel(); var previousHistory=conversationHistory.slice(-20); addMessage(q,false); busy=true;
-            var typing=addTyping(); var answer=await ask(q,previousHistory);
-            if(typing&&typing.parentNode)typing.parentNode.removeChild(typing);
-            addMessage(answer,true);
+            var typing=addTyping(); var answer=await ask(q,previousHistory,function(part){if(typing){typing.textContent=part;var box=document.getElementById('alMughalesAiMessages');if(box)box.scrollTop=box.scrollHeight;}});
+            if(typing){typing.classList.remove('al-ai-typing');typing.textContent=answer;var finalBox=document.getElementById('alMughalesAiMessages');if(finalBox)finalBox.scrollTop=finalBox.scrollHeight;}
             if(!/^تعذر الاتصال|^المساعد مشغول|^وصل المساعد إلى حد|^الاتصال أخذ وقتًا/.test(answer)){conversationHistory.push({role:'user',content:q},{role:'assistant',content:answer});conversationHistory=conversationHistory.slice(-20);}
             busy=false; return false;
         };

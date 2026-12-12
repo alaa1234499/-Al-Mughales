@@ -1924,22 +1924,44 @@ window.submitHealthConsultation = async function(event) {
     const typing=aiAdd('يكتب الآن…','bot');
     try{
       const endpoint=window.AL_MUGHALES_AI_ENDPOINT||'/api/ai';
-      const res=await fetch(endpoint,{
-        method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({message:q,history:previousHistory,mode:'health'}),
-        credentials:'omit'
-      });
-      let data={};try{data=await res.json();}catch(_){}
-      if(!res.ok)throw new Error(data.error||'تعذر الاتصال');
-      const ans=data.answer||data.response||data.result?.response||data.choices?.[0]?.message?.content;
-      if(!ans)throw new Error('لم يصل رد مفهوم');
-      if(typing?.parentNode)typing.parentNode.removeChild(typing);
-      aiAdd(ans,'bot');
-      aiHistory.push({role:'user',content:q},{role:'assistant',content:ans});
+      const controller=new AbortController();
+      const timeout=setTimeout(()=>controller.abort(),60000);
+      let ans='';
+      try{
+        const res=await fetch(endpoint,{
+          method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({message:q,history:previousHistory,mode:'health'}),
+          credentials:'omit',signal:controller.signal
+        });
+        if(!res.ok){let errorData={};try{errorData=await res.json();}catch(_){}throw new Error(errorData.error||'تعذر الاتصال');}
+        const contentType=(res.headers.get('content-type')||'').toLowerCase();
+        if(contentType.includes('text/event-stream')&&res.body){
+          const reader=res.body.getReader(),decoder=new TextDecoder();let buffer='';
+          while(true){
+            const part=await reader.read();if(part.done)break;
+            buffer+=decoder.decode(part.value,{stream:true});
+            const frames=buffer.split(/\r?\n\r?\n/);buffer=frames.pop()||'';
+            for(const frame of frames){
+              for(const line of frame.split(/\r?\n/)){
+                const trimmed=line.trim();if(!trimmed.startsWith('data:'))continue;
+                const payload=trimmed.slice(5).trim();if(!payload||payload==='[DONE]')continue;
+                try{const obj=JSON.parse(payload);const token=typeof obj.response==='string'?obj.response:(obj.choices?.[0]?.delta?.content||'');if(token){ans+=token;const target=typing?.querySelector('div');if(target)target.textContent=ans;const box=document.getElementById('healthAIChat');if(box)box.scrollTop=box.scrollHeight;}}catch(_){}
+              }
+            }
+          }
+        }else{
+          let data={};try{data=await res.json();}catch(_){}
+          ans=data.answer||data.response||data.result?.response||data.choices?.[0]?.message?.content||'';
+          if(ans){const target=typing?.querySelector('div');if(target)target.textContent=ans;}
+        }
+        if(!ans)throw new Error('لم يصل رد مفهوم');
+      }finally{clearTimeout(timeout);}
+      if(typing){typing.className='health-ai-message bot';const finalText=typing.querySelector('div');if(finalText)finalText.textContent=ans.trim();}
+      aiHistory.push({role:'user',content:q},{role:'assistant',content:ans.trim()});
       aiHistory=aiHistory.slice(-20);
     }catch(err){
       if(typing?.parentNode)typing.parentNode.removeChild(typing);
-      aiAdd(err?.message||'تعذر الاتصال بالمساعد الآن. جرّب مرة أخرى.','bot');
+      aiAdd(err?.name==='AbortError'?'الاتصال أخذ وقتًا أطول من المتوقع. جرّب مرة أخرى.':(err?.message||'تعذر الاتصال بالمساعد الآن. جرّب مرة أخرى.'),'bot');
     }finally{aiBusy=false;}
     return false;
   };
